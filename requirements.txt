@@ -1,0 +1,11 @@
+# Web framework
+fastapi
+uvicorn[standard]
+
+# Data validation and configuration
+pydantic
+pydantic-settings
+
+# LangChain fundamentals
+langchain-core
+langchain-ollama
