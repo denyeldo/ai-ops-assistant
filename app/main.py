@@ -14,10 +14,20 @@ from app.chains.structured_incident_chain import (
     StructuredIncidentChain,
 )
 
+from app.chains.tool_incident_chain import (
+    ToolIncidentChain,
+)
+
+from app.tools.tool_executor import ToolExecutor
+
 from app.services.chat_service import ChatService
 
 from app.services.incident_analysis_service import (
     IncidentAnalysisService,
+)
+
+from app.services.tool_incident_service import (
+    ToolIncidentService,
 )
 
 from app.controllers.chat_controller import (
@@ -26,6 +36,10 @@ from app.controllers.chat_controller import (
 
 from app.controllers.incident_controller import (
     router as incident_router,
+)
+
+from app.controllers.tool_incident_controller import (
+    router as tool_incident_router,
 )
 
 
@@ -51,9 +65,17 @@ async def lifespan(app: FastAPI):
         settings.app_name,
     )
 
+    # Initialize shared LLM client
+
     llm_client = LLMClient(
         settings=settings,
     )
+
+    # Initialize tool executor
+
+    tool_executor = ToolExecutor()
+
+    # Initialize chains
 
     incident_chain = IncidentChain(
         llm_client=llm_client,
@@ -62,6 +84,13 @@ async def lifespan(app: FastAPI):
     structured_incident_chain = StructuredIncidentChain(
         llm_client=llm_client,
     )
+
+    tool_incident_chain = ToolIncidentChain(
+        llm_client=llm_client,
+        tool_executor=tool_executor,
+    )
+
+    # Initialize services
 
     chat_service = ChatService(
         settings=settings,
@@ -73,16 +102,32 @@ async def lifespan(app: FastAPI):
         structured_incident_chain=structured_incident_chain,
     )
 
+    tool_incident_service = ToolIncidentService(
+        settings=settings,
+        tool_incident_chain=tool_incident_chain,
+    )
+
+    # Register dependencies in application state
+
     app.state.chat_service = chat_service
 
     app.state.incident_analysis_service = (
         incident_analysis_service
     )
 
+    app.state.tool_incident_service = (
+        tool_incident_service
+    )
+
     try:
 
         logger.info(
             "Application services initialized"
+        )
+
+        logger.info(
+            "Available incident tools: %s",
+            tool_executor.available_tools(),
         )
 
         yield
@@ -92,6 +137,8 @@ async def lifespan(app: FastAPI):
         app.state.chat_service = None
 
         app.state.incident_analysis_service = None
+
+        app.state.tool_incident_service = None
 
         logger.info(
             "Application shutdown completed"
@@ -111,6 +158,10 @@ app.include_router(
 
 app.include_router(
     incident_router
+)
+
+app.include_router(
+    tool_incident_router
 )
 
 
