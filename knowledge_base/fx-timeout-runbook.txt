@@ -1,0 +1,155 @@
+RUNBOOK ID: RB-FX-001
+TITLE: FX Service Timeout Investigation
+VERSION: 1.0
+OWNER: Payment Operations
+STATUS: TRAINING_ONLY
+
+PURPOSE
+
+This sample runbook describes a read-only investigation
+procedure for FX service timeouts within a distributed
+payment processing architecture.
+
+It is intended for demonstration and AI assistant training.
+It is not an approved production operating procedure.
+
+SECTION 1: INCIDENT CLASSIFICATION
+
+Error Code: DOWNSTREAM_TIMEOUT
+
+Description:
+The payment service did not receive a response from
+a downstream dependency within the configured timeout.
+
+A timeout does not establish whether the downstream
+operation succeeded, failed or remains in progress.
+
+Possible causes:
+- High downstream service latency.
+- Network connectivity issues.
+- Resource exhaustion.
+- Dependency unavailability.
+
+SECTION 2: FX BOOKING TIMEOUT
+
+Error Code: FX_BOOKING_TIMEOUT
+
+Description:
+The payment service did not receive confirmation of
+an FX booking request within the configured timeout.
+
+The actual FX booking status may be unknown.
+
+Required investigation:
+1. Retrieve the original payment transaction identifier.
+2. Retrieve the FX booking reference, if available.
+3. Check the payment transaction state independently.
+4. Verify the FX booking status with the FX system.
+5. Review correlation identifiers and application logs.
+6. Check whether the FX quote remains valid.
+7. Reconcile the payment state and FX booking state.
+
+Never conclude that the FX booking failed solely
+because the payment service experienced a timeout.
+
+SECTION 3: UPSTREAM PROVIDER TIMEOUT
+
+Error Code: UPSTREAM_TIMEOUT
+
+Description:
+The FX service experienced a timeout when communicating
+with an upstream rate provider or another dependency.
+
+Recommended investigation:
+- Review the upstream dependency status.
+- Review FX service error records.
+- Check downstream and upstream service latency.
+- Review timeout and circuit breaker configuration.
+- Establish whether the affected operation was a quote
+  retrieval or a booking request.
+
+Quote retrieval and FX booking are different operations
+and must not be treated as interchangeable.
+
+SECTION 4: DEPENDENCY FAILURE
+
+Error Code: DEPENDENCY_FAILURE
+
+Description:
+A required service did not complete its expected operation.
+
+Review the originating error code and determine which
+dependency failed or became unavailable.
+
+Do not assume that all downstream operations failed
+because the payment orchestration failed.
+
+SECTION 5: REQUIRED INVESTIGATION INFORMATION
+
+Collect the following information when available:
+
+- Transaction identifier.
+- FX booking reference.
+- FX quote identifier.
+- Service name.
+- Application environment.
+- Correlation identifier.
+- Original payment state.
+- Verified FX booking state.
+- Relevant service health metrics.
+- Relevant application error records.
+
+If information is unavailable, record it as missing.
+Never invent transaction states, booking references,
+account balances or operational metrics.
+
+SECTION 6: RETRY AND RECOVERY RESTRICTIONS
+
+Automatic payment retries are not authorized by
+this runbook.
+
+Before any recovery decision:
+
+1. Verify the original payment state.
+2. Verify the FX booking state.
+3. Reconcile both states.
+4. Verify quote validity where applicable.
+5. Check existing idempotency records.
+6. Check whether a duplicate financial operation
+   could occur.
+7. Follow the authorized operational approval process.
+
+A successful FX booking does not independently
+authorize retrying the original payment.
+
+An unknown or inconsistent status requires escalation
+to the appropriate payment and FX operations teams.
+
+SECTION 7: INCIDENT ESCALATION
+
+Escalate incidents when:
+
+- The FX booking state cannot be verified.
+- The payment and FX booking states are inconsistent.
+- Duplicate execution is suspected.
+- Financial reconciliation is incomplete.
+- The required operational authorization is unavailable.
+
+SECTION 8: INCIDENT REPORTING
+
+An investigation report should distinguish:
+
+- Observed facts.
+- Retrieved operational evidence.
+- Applicable runbook procedures.
+- Possible but unverified causes.
+- Missing information.
+- Recommended read-only investigation steps.
+
+The AI assistant must not represent simulated monitoring
+data as verified live production information.
+
+The assistant must not execute payments, retry financial
+operations, reverse FX bookings or modify production records.
+
+END OF RUNBOOK
