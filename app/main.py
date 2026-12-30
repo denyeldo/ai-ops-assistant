@@ -53,6 +53,35 @@ from app.controllers.rag_controller import (
     router as rag_router,
 )
 
+from contextlib import asynccontextmanager as _investigation_asynccontextmanager
+from app.controllers.investigation_controller import (
+    router as investigation_router,
+)
+from app.graphs.bounded_incident_triage_graph import (
+    build_bounded_incident_triage_graph,
+)
+from app.graphs.checkpoint_store import open_checkpoint_store
+from app.services.checkpointed_incident_service import (
+    CheckpointedIncidentService,
+)
+from app.tools.tool_executor import ToolExecutor as InvestigationToolExecutor
+
+import logging as _approval_logging
+import os as _approval_os
+from contextlib import asynccontextmanager as _approval_asynccontextmanager
+from app.config.settings import get_settings as _approval_get_settings
+from app.controllers.approval_incident_controller import (
+    router as approval_incident_router,
+)
+from app.graphs.approval_checkpoint_store import open_approval_checkpoint_store
+from app.graphs.approval_incident_triage_graph import (
+    build_approval_incident_triage_graph,
+)
+from app.services.approval_incident_service import ApprovalIncidentService
+from app.tools.tool_executor import ToolExecutor as ApprovalToolExecutor
+
+
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -246,11 +275,137 @@ async def lifespan(app: FastAPI):
         )
 
 
+# BEGIN LESSON 9.7.6 INVESTIGATION LIFESPAN
+@_investigation_asynccontextmanager
+async def lifespan_with_investigations(application):
+    """Extend the existing lifecycle without recreating its resources."""
+
+    application.state.investigation_service = None
+
+    # Existing LLM, RAG, vector store and service initialization.
+    async with lifespan(application) as existing_state:
+
+        rag_chain = getattr(
+            application.state,
+            "rag_chain",
+            None,
+        )
+
+        if rag_chain is None:
+
+            raise RuntimeError(
+                "The existing lifespan must initialize app.state.rag_chain"
+            )
+
+        # This context owns the PostgreSQL checkpoint connection pool.
+        async with open_checkpoint_store() as checkpointer:
+
+            graph = build_bounded_incident_triage_graph(
+                chat_model=rag_chain.chat_model,
+                rag_chain=rag_chain,
+                tool_executor=InvestigationToolExecutor(),
+                checkpointer=checkpointer,
+            )
+
+            investigation_service = CheckpointedIncidentService(
+                graph=graph,
+            )
+
+            application.state.investigation_service = (
+                investigation_service
+            )
+
+            try:
+
+                # Preserve any lifespan state returned by the old context.
+                yield existing_state
+
+            finally:
+
+                # Remove the public service reference before pool shutdown.
+                application.state.investigation_service = None
+
+
+# END LESSON 9.7.6 INVESTIGATION LIFESPAN
+
+
+# BEGIN LESSON 9.7.7 APPROVAL LIFESPAN
+@_approval_asynccontextmanager
+async def lifespan_with_approvals(application):
+    """Extend Lesson 9.7.6 with an opt-in, isolated approval store."""
+
+    logger = _approval_logging.getLogger(__name__)
+
+    application.state.approval_demo_enabled = False
+    application.state.approval_incident_service = None
+
+    # Preserve every existing application resource and its cleanup.
+    async with lifespan_with_investigations(application) as existing_state:
+
+        if _approval_os.environ.get("AIOPS_APPROVAL_DEMO") != "1":
+            logger.info("Local approval demo disabled")
+            yield existing_state
+            return
+
+        settings = _approval_get_settings()
+
+        if settings.app_env not in {"development", "test"}:
+            raise RuntimeError(
+                "AIOPS_APPROVAL_DEMO requires development or test environment"
+            )
+
+        rag_chain = getattr(application.state, "rag_chain", None)
+
+        if rag_chain is None:
+            raise RuntimeError("Existing lifespan must initialize rag_chain")
+
+        if getattr(application.state, "investigation_service", None) is None:
+            raise RuntimeError("Lesson 9.7.6 investigation service is unavailable")
+
+        # Separate pool and aiops_approval search path. No setup() or DDL
+        # at startup; the store must have been initialized explicitly.
+        async with open_approval_checkpoint_store() as approval_checkpointer:
+
+            graph = build_approval_incident_triage_graph(
+                chat_model=rag_chain.chat_model,
+                rag_chain=rag_chain,
+                tool_executor=ApprovalToolExecutor(),
+                checkpointer=approval_checkpointer,
+            )
+
+            service = ApprovalIncidentService(graph=graph)
+
+            # Expose the service only after all initialization succeeds.
+            try:
+                application.state.approval_incident_service = service
+                application.state.approval_demo_enabled = True
+
+                logger.info("Local approval investigation service initialized")
+
+                yield existing_state
+
+            finally:
+                # Disable routes before closing the associated pool.
+                application.state.approval_demo_enabled = False
+                application.state.approval_incident_service = None
+
+                logger.info("Local approval investigation service stopped")
+
+
+# END LESSON 9.7.7 APPROVAL LIFESPAN
+
+
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    lifespan=lifespan,
+    lifespan=lifespan_with_approvals,
 )
+
+
+app.include_router(approval_incident_router)
+
+
+app.include_router(investigation_router)
 
 
 app.include_router(

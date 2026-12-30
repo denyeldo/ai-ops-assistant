@@ -16,7 +16,7 @@ class VectorSettings(BaseSettings):
         env_file_encoding="utf-8",
         env_prefix="PGVECTOR_",
         case_sensitive=False,
-        extra="forbid",
+        extra="ignore",
         frozen=True,
         hide_input_in_errors=True,
     )

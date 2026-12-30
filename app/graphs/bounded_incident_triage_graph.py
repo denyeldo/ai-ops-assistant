@@ -1,4 +1,4 @@
-"""Lesson 9.7.5: a policy-controlled evidence evaluation and retry loop."""
+"""Lesson 9.7.6: bounded incident investigation with durable checkpoints."""
 
 import argparse
 import asyncio
@@ -7,9 +7,18 @@ import logging
 
 from operator import add
 from time import perf_counter
-from typing import Annotated, Any, Literal
 
+from typing import (
+    Annotated,
+    Any,
+    Literal,
+)
+
+from uuid import UUID, uuid4
+
+from langchain_core.runnables import RunnableConfig
 from langchain_ollama import ChatOllama
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from app.chains.rag_chain import RAGChain
@@ -41,6 +50,7 @@ MAX_ATTEMPTS_PER_TARGET = 2  # Initial attempt + at most one retry.
 MAX_TOTAL_RETRIES = 3
 RETRY_DELAY_SECONDS = 0.25
 GRAPH_RECURSION_LIMIT = 32
+CHECKPOINT_HISTORY_LIMIT = 20
 
 InvestigationTarget = Literal[
     "rag",
@@ -356,8 +366,10 @@ def build_bounded_incident_triage_graph(
     chat_model: ChatOllama,
     rag_chain: RAGChain,
     tool_executor: ToolExecutor,
+    *,
+    checkpointer: BaseCheckpointSaver | None = None,
 ):
-    """Build a parallel first pass followed by a bounded cyclic graph."""
+    """Build the same bounded graph, optionally persisting its state."""
     classifier = LLMIncidentClassifier(chat_model)
     tool_nodes = ToolInvestigationNodes(tool_executor)
     investigation = ParallelInvestigationNodes(
@@ -432,11 +444,21 @@ def build_bounded_incident_triage_graph(
 
     builder.add_edge("finalize_response", END)
 
-    return builder.compile()
+    return builder.compile(checkpointer=checkpointer)
 
 
-async def verify_retries() -> None:
-    """Exercise real installed LangGraph with mocked I/O; no live providers."""
+def checkpoint_config(thread_id: str) -> RunnableConfig:
+    """Use one UUID per investigation; keep the recursion policy unchanged."""
+    return {
+        "configurable": {
+            "thread_id": str(UUID(thread_id)),
+        },
+        "recursion_limit": GRAPH_RECURSION_LIMIT,
+    }
+
+
+async def verify_retries(*, checkpointed: bool = False) -> None:
+    """Exercise the actual runtime with mocked I/O, optionally in-memory persistence."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
 
@@ -477,6 +499,7 @@ async def verify_retries() -> None:
         tool_outcomes,
         category="FX_TIMEOUT",
         payload=None,
+        pause=False,
     ):
         model = Mock()
         classify = AsyncMock(return_value={
@@ -503,11 +526,72 @@ async def verify_retries() -> None:
             )
 
         executor = Mock(execute=AsyncMock(side_effect=mock_tool))
-        graph = build_bounded_incident_triage_graph(model, rag_chain, executor)
-        result = await graph.ainvoke(
-            case if payload is None else payload,
-            config={"recursion_limit": GRAPH_RECURSION_LIMIT},
-        )
+        request_payload = case if payload is None else payload
+
+        if checkpointed:
+            from langgraph.checkpoint.memory import InMemorySaver
+
+            saver = InMemorySaver()
+            config = checkpoint_config(str(uuid4()))
+            graph = build_bounded_incident_triage_graph(
+                model, rag_chain, executor, checkpointer=saver,
+            )
+
+            if pause:
+                # Deliberately stop after the first pass has been recorded.
+                await graph.ainvoke(
+                    request_payload,
+                    config=config,
+                    durability="sync",
+                    interrupt_after=["record_initial_attempts"],
+                )
+                snapshot = await graph.aget_state(config)
+                assert tuple(snapshot.next) == ("evaluate_evidence",)
+                assert snapshot.values["retry_count"] == 0
+                assert rag_chain.ask.await_count == 1
+                assert all(count == 1 for count in calls.values())
+
+                # Recompile against the same saver to demonstrate recovery.
+                graph = build_bounded_incident_triage_graph(
+                    model, rag_chain, executor, checkpointer=saver,
+                )
+                result = await graph.ainvoke(
+                    None,
+                    config=config,
+                    durability="sync",
+                )
+            else:
+                result = await graph.ainvoke(
+                    request_payload,
+                    config=config,
+                    durability="sync",
+                )
+
+            snapshot = await graph.aget_state(config)
+            assert not snapshot.next
+            for field in (
+                "retry_count",
+                "attempt_counts",
+                "attempt_history",
+                "evidence_status",
+                "termination_reason",
+            ):
+                assert snapshot.values[field] == result[field]
+
+            history_count = 0
+            async for _ in graph.aget_state_history(config, limit=2):
+                history_count += 1
+            assert history_count == 2
+
+        else:
+            graph = build_bounded_incident_triage_graph(
+                model, rag_chain, executor,
+            )
+            result = await graph.ainvoke(
+                request_payload,
+                config={"recursion_limit": GRAPH_RECURSION_LIMIT},
+            )
+
         assert classify.await_count == 1
         assert result["verified_live_data"] is False
         assert result["actions_executed"] is False
@@ -522,6 +606,7 @@ async def verify_retries() -> None:
             "get_service_health": [failure, success],
             "get_recent_errors": [success],
         },
+        pause=checkpointed,
     )
     assert rag_calls == 2 and calls == {
         "get_service_health": 2, "get_recent_errors": 1,
@@ -575,10 +660,67 @@ async def verify_retries() -> None:
     assert result["evidence_status"] == "RUNBOOK_ONLY"
     print("PASS: no tool execution without explicit request scope.")
 
+    if checkpointed:
+        print("PASS: checkpoint history, pause/resume, and persisted final states.")
 
-async def main() -> None:
-    """Exercise the graph using the existing application lifespan."""
+
+
+async def show_checkpoint_history(
+    graph,
+    config: RunnableConfig,
+) -> None:
+    """Display the most recent checkpoint headers, not raw incident evidence."""
+    entries = []
+
+    async for snapshot in graph.aget_state_history(
+        config,
+        limit=CHECKPOINT_HISTORY_LIMIT,
+    ):
+        values = snapshot.values
+        entries.append(
+            {
+                "checkpoint_id": (
+                    snapshot.config.get("configurable", {}).get("checkpoint_id")
+                ),
+                "step": (snapshot.metadata or {}).get("step"),
+                "created_at": snapshot.created_at,
+                "next_nodes": list(snapshot.next),
+                "retry_count": values.get("retry_count"),
+                "evidence_status": values.get("evidence_status"),
+                "termination_reason": values.get("termination_reason"),
+            }
+        )
+
+    if not entries:
+        raise ValueError("No checkpoint history found for the supplied thread ID")
+
+    print(json.dumps(entries, indent=4))
+
+
+async def main(
+    *,
+    history_thread_id: str | None = None,
+    resume_thread_id: str | None = None,
+    pause_after_first_pass: bool = False,
+) -> None:
+    """Run or inspect a single local investigation using PostgreSQL checkpoints."""
     from app.main import app
+    from app.graphs.checkpoint_store import open_checkpoint_store
+
+    if sum(
+        (
+            history_thread_id is not None,
+            resume_thread_id is not None,
+            pause_after_first_pass,
+        )
+    ) > 1:
+        raise ValueError("Choose only one checkpoint operation")
+
+    # A new investigation always receives a NEW thread ID.
+    # Reusing a completed thread with fresh input would reuse its reducer state.
+    thread_id = history_thread_id or resume_thread_id or str(uuid4())
+    config = checkpoint_config(thread_id)
+    print(f"Thread ID: {thread_id}", flush=True)
 
     async with app.router.lifespan_context(app):
         rag_chain = getattr(app.state, "rag_chain", None)
@@ -589,35 +731,124 @@ async def main() -> None:
                 "Check dependency registration in main.py."
             )
 
-        graph = build_bounded_incident_triage_graph(
-            chat_model=rag_chain.chat_model,
-            rag_chain=rag_chain,
-            tool_executor=ToolExecutor(),
-        )
+        # Table setup is intentionally handled by scripts.initialize_checkpoints.
+        async with open_checkpoint_store() as checkpointer:
+            graph = build_bounded_incident_triage_graph(
+                chat_model=rag_chain.chat_model,
+                rag_chain=rag_chain,
+                tool_executor=ToolExecutor(),
+                checkpointer=checkpointer,
+            )
 
-        started = perf_counter()
-        result = await graph.ainvoke(
-            {
-                "question": "Investigate an FX booking timeout.",
-                "service_name": "payment-service",
-                "environment": "production",
-            },
-            config={"recursion_limit": GRAPH_RECURSION_LIMIT},
-        )
+            if history_thread_id is not None:
+                await show_checkpoint_history(graph, config)
+                return
 
-        print(json.dumps(result, indent=4))
-        print(f"Total workflow latency: {(perf_counter() - started) * 1000:.2f} ms")
+            started = perf_counter()
+
+            if resume_thread_id is not None:
+                snapshot = await graph.aget_state(config)
+                saved_id = snapshot.config.get("configurable", {}).get(
+                    "checkpoint_id"
+                )
+
+                if not saved_id:
+                    raise ValueError(
+                        "No stored workflow found for this thread ID"
+                    )
+
+                if not snapshot.next:
+                    print("No pending nodes; nothing to resume.")
+                    return
+
+                if any(task.interrupts for task in snapshot.tasks):
+                    raise RuntimeError(
+                        "A human input interrupt is pending. "
+                        "Resume through an explicit approval workflow."
+                    )
+
+                # Resume the pending work; do not inject the original input.
+                result = await graph.ainvoke(
+                    None,
+                    config=config,
+                    durability="sync",
+                )
+
+            else:
+                payload = {
+                    "question": "Investigate an FX booking timeout.",
+                    "service_name": "payment-service",
+                    "environment": "production",
+                }
+                result = await graph.ainvoke(
+                    payload,
+                    config=config,
+                    durability="sync",
+                    interrupt_after=(
+                        ["record_initial_attempts"]
+                        if pause_after_first_pass else None
+                    ),
+                )
+
+            snapshot = await graph.aget_state(config)
+
+            if snapshot.next:
+                print("Workflow paused; pending nodes:", list(snapshot.next))
+                print("Resume with --resume", thread_id)
+            else:
+                print("Workflow execution has no pending nodes.")
+
+            print(json.dumps(result, indent=4))
+            print(
+                f"Run latency: {(perf_counter() - started) * 1000:.2f} ms"
+            )
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser(
-        description="Bounded read-only incident investigation loop"
+        description="Bounded read-only incident investigation with checkpoints"
     )
-    parser.add_argument("--verify", action="store_true")
+
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument(
+        "--verify",
+        action="store_true",
+        help="Run original retry checks without a checkpointer",
+    )
+    options.add_argument(
+        "--verify-checkpoints",
+        action="store_true",
+        help="Run retry and pause/resume checks with an in-memory checkpointer",
+    )
+    options.add_argument(
+        "--pause-after-first-pass",
+        action="store_true",
+        help="Start a new thread and pause after recording its initial attempts",
+    )
+    options.add_argument(
+        "--history",
+        metavar="THREAD_ID",
+        type=UUID,
+        help="Inspect persisted checkpoint headers without executing graph nodes",
+    )
+    options.add_argument(
+        "--resume",
+        metavar="THREAD_ID",
+        type=UUID,
+        help="Resume pending execution for an existing thread",
+    )
     args = parser.parse_args()
 
     if args.verify:
         asyncio.run(verify_retries())
+    elif args.verify_checkpoints:
+        asyncio.run(verify_retries(checkpointed=True))
     else:
-        asyncio.run(main())
+        asyncio.run(
+            main(
+                history_thread_id=str(args.history) if args.history else None,
+                resume_thread_id=str(args.resume) if args.resume else None,
+                pause_after_first_pass=args.pause_after_first_pass,
+            )
+        )
